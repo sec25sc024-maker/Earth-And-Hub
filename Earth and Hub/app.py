@@ -1,5 +1,7 @@
 import os
 import webbrowser
+import json
+from markupsafe import escape
 from threading import Timer
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
@@ -607,68 +609,159 @@ SCHOLARSHIPS_DB = [
     }
 ]
 
-@app.route("/")
-def index():
-    return send_from_directory(os.getcwd(), "index.html")
-
 @app.route("/match-scholarship", methods=["POST"])
 def match_scholarship():
+    connection = None
+
     try:
         data = request.get_json(force=True) or {}
-        try:
-            marks = float(data.get("marks", 0))
-        except (ValueError, TypeError):
-            marks = 0.0
 
         try:
-            income = float(data.get("income", 0))
-        except (ValueError, TypeError):
-            income = 0.0
+            marks = float(data["marks"])
+            income = float(data["income"])
+        except (KeyError, ValueError, TypeError):
+            return jsonify({
+                "success": False,
+                "error": "Please provide valid marks and family income."
+            }), 400
 
         caste = data.get("caste", "OBC / BC / MBC")
         lang = data.get("lang", "en")
+
         if lang not in ["en", "ta", "hi"]:
             lang = "en"
 
+        from modules.db_connection import get_db_connection
+        connection = get_db_connection()
+
+        rows = connection.execute("""
+            SELECT
+                s.*,
+                t.translated_name,
+                t.translated_type,
+                t.translated_amount,
+                t.translated_documents,
+                t.translated_location
+            FROM scholarships s
+            LEFT JOIN scholarship_translations t
+                ON s.id = t.scholarship_id
+                AND t.language = ?
+        """, (lang,)).fetchall()
+
         matched = []
-        for s in SCHOLARSHIPS_DB:
-            # Check income condition
-            income_ok = income <= s["max_income"]
-            # Check marks condition
-            marks_ok = marks >= s["min_marks"]
-            # Check caste condition
-            caste_ok = (caste in s["caste_allowed"]) or ("General / OC" in s["caste_allowed"])
+
+        for scholarship in rows:
+            if scholarship["income_limit"] is None:
+                continue
+
+            if scholarship["minimum_marks"] is None:
+                continue
+
+            if not scholarship["caste_allowed"]:
+                continue
+
+            try:
+                allowed_castes = json.loads(scholarship["caste_allowed"])
+            except (ValueError, TypeError):
+                continue
+
+            if not isinstance(allowed_castes, list):
+                continue
+
+            income_ok = income <= float(scholarship["income_limit"])
+            marks_ok = marks >= float(scholarship["minimum_marks"])
+
+            caste_ok = (
+                caste in allowed_castes
+                or "General / OC" in allowed_castes
+            )
 
             if income_ok and marks_ok and caste_ok:
-                matched.append(s)
-
-        # Fallback to general open schemes if none strictly match criteria
-        if not matched:
-            matched = [s for s in SCHOLARSHIPS_DB if s["id"] in [7, 9, 14]]
+                matched.append(scholarship)
 
         headers = {
-            "en": ["Scholarship / Scheme Name", "Donor / Sector", "Value / Benefit", "Mandatory Documents", "Where to Apply"],
-            "ta": ["உதவித்தொகை / திட்டத்தின் பெயர்", "வழங்கும் அமைப்பு", "உதவித் தொகை", "தேவையான ஆவணங்கள்", "விண்ணப்பிக்கும் இடம்"],
-            "hi": ["छात्रवृत्ति / योजना का नाम", "प्रदाता / क्षेत्र", "छात्रवृत्ति राशि", "आवश्यक दस्तावेज", "आवेदन कहाँ करें"]
+            "en": [
+                "Scholarship / Scheme Name",
+                "Donor / Sector",
+                "Value / Benefit",
+                "Mandatory Documents",
+                "Where to Apply"
+            ],
+            "ta": [
+                "உதவித்தொகை / திட்டத்தின் பெயர்",
+                "வழங்கும் அமைப்பு",
+                "உதவித் தொகை",
+                "தேவையான ஆவணங்கள்",
+                "விண்ணப்பிக்கும் இடம்"
+            ],
+            "hi": [
+                "छात्रवृत्ति / योजना का नाम",
+                "प्रदाता / क्षेत्र",
+                "छात्रवृत्ति राशि",
+                "आवश्यक दस्तावेज",
+                "आवेदन कहाँ करें"
+            ]
         }
 
-        th_cols = "".join([f"<th>{col}</th>" for col in headers[lang]])
+        th_cols = "".join(
+            f"<th>{escape(column)}</th>" for column in headers[lang]
+        )
 
         tr_rows = ""
-        for s in matched:
-            name = s["name"][lang]
-            stype = s["type"][lang]
-            val = s["value"][lang]
-            docs = s["documents"][lang]
-            where = s["where"][lang]
+
+        for scholarship in matched:
+            if lang == "en":
+                name = scholarship["scholarship_name"]
+                scholarship_type = scholarship["scholarship_type"] or ""
+                amount = scholarship["scholarship_amount"] or ""
+                documents = scholarship["documents"] or ""
+                location = scholarship["application_location"] or ""
+            else:
+                name = (
+                    scholarship["translated_name"]
+                    or scholarship["scholarship_name"]
+                )
+                scholarship_type = (
+                    scholarship["translated_type"]
+                    or scholarship["scholarship_type"]
+                    or ""
+                )
+                amount = (
+                    scholarship["translated_amount"]
+                    or scholarship["scholarship_amount"]
+                    or ""
+                )
+                documents = (
+                    scholarship["translated_documents"]
+                    or scholarship["documents"]
+                    or ""
+                )
+                location = (
+                    scholarship["translated_location"]
+                    or scholarship["application_location"]
+                    or ""
+                )
 
             tr_rows += f"""
             <tr>
-                <td><strong>{name}</strong></td>
-                <td><span class="badge">{stype}</span></td>
-                <td>{val}</td>
-                <td>{docs}</td>
-                <td>{where}</td>
+                <td><strong>{escape(str(name))}</strong></td>
+                <td><span class="badge">{escape(str(scholarship_type))}</span></td>
+                <td>{escape(str(amount))}</td>
+                <td>{escape(str(documents))}</td>
+                <td>{escape(str(location))}</td>
+            </tr>
+            """
+
+        if not matched:
+            messages = {
+                "en": "No scholarships found matching your eligibility criteria.",
+                "ta": "உங்கள் தகுதி நிபந்தனைகளுக்கு பொருந்தும் உதவித்தொகைகள் எதுவும் கிடைக்கவில்லை.",
+                "hi": "आपकी पात्रता शर्तों से मेल खाने वाली कोई छात्रवृत्ति नहीं मिली।"
+            }
+
+            tr_rows = f"""
+            <tr>
+                <td colspan="5">{escape(messages[lang])}</td>
             </tr>
             """
 
@@ -683,10 +776,22 @@ def match_scholarship():
         </table>
         """
 
-        return jsonify({"success": True, "result": table_html.strip(), "count": len(matched)})
+        return jsonify({
+            "success": True,
+            "result": table_html.strip(),
+            "count": len(matched)
+        })
 
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception as error:
+        return jsonify({
+            "success": False,
+            "error": str(error)
+        }), 500
+
+    finally:
+        if connection is not None:
+            connection.close()
+
 
 if __name__ == "__main__":
     print("Server running at: http://127.0.0.1:5000")
